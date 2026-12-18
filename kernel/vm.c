@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "vmstat.h"
 
 /*
  * the kernel's page table.
@@ -489,3 +490,77 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
+static void vmprintwalk(pagetable_t pt, int level, uint64 base){
+  for (int i = 0; i < 512; i++){
+    pte_t pte = pt[i];
+    if ((pte & PTE_V) == 0){
+      continue;
+    }
+    uint64 va = base + ((uint64)i << (12 + 9 * level));
+    if (va >= MAXVA - 2 * PGSIZE){
+      continue;
+    }
+    uint64 pa = PTE2PA(pte);
+    for (int j = 0; j < 3 - level; j++){
+      printk("| ");
+    }
+    printk("%d va=%p pte=%p pa=%p", i, (void *)va, (void *)pte, (void *)pa);
+    if (pte & (PTE_R | PTE_W | PTE_X)){
+      printk(" %c%c%c%c\n",
+             (pte & PTE_R) ? 'R' : '-',
+             (pte & PTE_W) ? 'W' : '-',
+             (pte & PTE_X) ? 'X' : '-',
+             (pte & PTE_U) ? 'U' : '-');
+    } 
+    else {
+      printk("\n");
+      if (level > 0){
+        vmprintwalk((pagetable_t)pa, level - 1, va);
+      }
+    }
+  }
+}
+
+void vmprint(pagetable_t pt){
+  printk("root %p\n", (void *)pt);
+  vmprintwalk(pt, 2, 0);
+}
+
+uint64 ptpages(pagetable_t pt){
+  uint64 amt = 1;
+  for (int i = 0; i < 512; i++){
+    pte_t pte = pt[i];
+    if ((pte & PTE_V) && !(pte & (PTE_R | PTE_W | PTE_X))){
+      amt += ptpages((pagetable_t)PTE2PA(pte));
+    }
+  }
+  return amt;
+}
+
+int vmstat(uint64 address){
+  struct proc *p = myproc();
+  struct vmstat stat;
+  uint64 va;
+  pte_t *pte;
+  stat.sz = p->sz;
+  stat.resident = 0;
+  stat.lazy = 0;
+
+  for (va = 0; va < p->sz; va += PGSIZE){
+    pte = walk(p->pagetable, va, 0);
+    if (pte && (*pte & PTE_V) && (*pte & PTE_U)){
+      stat.resident++;
+    }
+    else{
+      stat.lazy++;
+    }
+  }
+  stat.ptpages = ptpages(p->pagetable);
+  stat.freepages = freepages();
+  if (copyout(p->pagetable, p->sz, address, (char *)&stat, sizeof(stat)) < 0){
+    return -1;
+  }
+  return 0;
+}
+
